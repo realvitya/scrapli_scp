@@ -671,6 +671,67 @@ class PutConfigTests(unittest.IsolatedAsyncioTestCase):
         self.assert_staging_removed()
 
 
+class PutImageTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.scp = AsyncSCPFortiOS(SimpleNamespace(
+            host="firewall", timeout_ops=0,
+            transport=SimpleNamespace(session=Mock()),
+        ))
+        self.scp._ensure_scp_capability = AsyncMock(return_value=True)
+        self.scp._cleanup_after_transfer = AsyncMock()
+        self.session = self.scp.conn.transport.session
+        self.scp_mock = patch("scrapli_scp.asyncscp.base.asyncssh.scp", new_callable=AsyncMock).start()
+        self.addCleanup(patch.stopall)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.image = Path(directory.name) / "FGT_VM64-v7-build1234-FORTINET.out"
+        self.image.write_bytes(bytes(range(256)) * 4)
+
+    async def test_primary_upload_reboots_without_cleanup(self):
+        result = await self.scp.put_image(self.image)
+        self.assertEqual(result, FileTransferResult(True, True, False))
+        self.assertEqual(self.scp_mock.call_args.args[:2], (str(self.image), (self.session, "fgt-image")))
+        self.scp._cleanup_after_transfer.assert_not_called()
+
+    async def test_secondary_upload_restores_device(self):
+        result = await self.scp.put_image(str(self.image), secondary=True)
+        self.assertEqual(result, FileTransferResult(True, True, False))
+        self.assertEqual(self.scp_mock.call_args.args[1], (self.session, "fgt-secondary-image"))
+        self.scp._cleanup_after_transfer.assert_awaited_once()
+
+    async def test_secondary_upload_without_cleanup(self):
+        await self.scp.put_image(str(self.image), secondary=True, cleanup=False)
+        self.scp._cleanup_after_transfer.assert_not_called()
+
+    async def test_failed_primary_upload_restores_device(self):
+        self.scp_mock.side_effect = asyncssh.SFTPFailure("Permission denied")
+        result = await self.scp.put_image(str(self.image))
+        self.assertFalse(result.transferred)
+        self.scp._cleanup_after_transfer.assert_awaited_once()
+
+    async def test_streams_are_rejected(self):
+        for stream in (io.StringIO("image"), io.BytesIO(b"image")):
+            with self.subTest(stream=stream), self.assertRaises(TypeError):
+                await self.scp.put_image(stream)
+        self.scp_mock.assert_not_called()
+
+    async def test_missing_or_empty_image_is_not_uploaded(self):
+        empty = self.image.with_name("empty.out")
+        empty.write_bytes(b"")
+        for source in (self.image.with_name("missing.out"), empty):
+            with self.subTest(source=source):
+                result = await self.scp.put_image(source)
+                self.assertEqual(result, FileTransferResult(False, False, False))
+        self.scp_mock.assert_not_called()
+        self.scp._ensure_scp_capability.assert_not_called()
+
+    async def test_scp_not_enabled(self):
+        self.scp._ensure_scp_capability.return_value = False
+        result = await self.scp.put_image(str(self.image), secondary=True)
+        self.assertFalse(result.transferred)
+        self.scp_mock.assert_not_called()
+
+
 @unittest.skipUnless(MEMFD_CREATE is not None, "Linux memfd_create required")
 class LinuxMemoryPutConfigTests(PutConfigTests):
     def setUp(self):

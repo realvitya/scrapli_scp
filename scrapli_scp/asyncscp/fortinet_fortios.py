@@ -385,6 +385,90 @@ class AsyncSCPFortiOS(AsyncSCPFeature):
             finally:
                 await _finish_before_cancelling(stack.aclose())
 
+        result = await self._put_file(
+            filename,
+            "fgt-restore-config",
+            reboots=True,
+            force_scp_config=force_scp_config,
+            cleanup=cleanup,
+            progress_handler=progress_handler,
+            prevent_timeout=prevent_timeout,
+        )
+        if result.transferred:
+            logger.info("Configuration uploaded, device is rebooting")
+        return result
+
+    async def put_image(self,
+                        filename: Union[str, "os.PathLike[str]"],
+                        secondary: bool = False,
+                        force_scp_config: bool = False,
+                        cleanup: bool = True,
+                        progress_handler: Optional[Callable] = None,
+                        prevent_timeout: Optional[float] = None,
+                        ) -> FileTransferResult:
+        """Upload a firmware image to the firewall
+
+        Primary partition (default): the image is copied to `fgt-image`. FortiOS installs it and
+        REBOOTS immediately after a successful upload, so the connection will drop.
+
+        Secondary partition: the image is copied to `fgt-secondary-image` and stored in the
+        non-active partition without reboot. Use `execute set-next-reboot secondary` to boot it.
+
+        Args:
+            filename: firmware image file path (e.g. FGT_xxx-v7-buildNNNN-FORTINET.out).
+                      Streams are not accepted.
+            secondary: If set to `True`, upload to the secondary (non-active) partition instead of
+                       the primary one.
+            force_scp_config: If set to `True`, SCP function will be enabled in the device configuration before transfer.
+                              If set to `False`, SCP functionality will be checked but won't
+                              configure the device.
+                              If set to `None`, capability won't be checked.
+            cleanup: If set to True, restore the SCP setting after the transfer. After a successful
+                     upload to the primary partition the device reboots, so nothing is restored.
+            progress_handler: function to call by file copy (used by asyncssh.scp function).
+            prevent_timeout: interval in seconds when we send an empty command to keep the SSH channel
+                             up, 0 to turn it off, default is the same as `timeout_ops`
+
+        Returns:
+            (FileTransferResult): Result of transfer. `verified` is always False since the device
+                                  does not report the checksum of the stored image.
+
+        Notes:
+            Missing or empty image is not uploaded.
+            Transfers on the same driver serialize device setup and cleanup.
+            Cancellation waits for active file operations and cleanup to finish.
+        """
+        filename = os.fspath(filename)  # TypeError for streams
+        result = await self._put_file(
+            filename,
+            "fgt-secondary-image" if secondary else "fgt-image",
+            reboots=not secondary,
+            force_scp_config=force_scp_config,
+            cleanup=cleanup,
+            progress_handler=progress_handler,
+            prevent_timeout=prevent_timeout,
+        )
+        if result.transferred:
+            if secondary:
+                logger.info("Firmware image uploaded to the secondary partition")
+            else:
+                logger.info("Firmware image uploaded, device is upgrading and rebooting")
+        return result
+
+    async def _put_file(self,
+                        filename: str,
+                        remote_name: str,
+                        reboots: bool,
+                        force_scp_config: Optional[bool],
+                        cleanup: bool,
+                        progress_handler: Optional[Callable],
+                        prevent_timeout: Optional[float],
+                        ) -> FileTransferResult:
+        """Upload a local file to a FortiOS special remote file.
+
+        `reboots` tells that the device reboots after a successful upload, in which case the SCP
+        setting is not restored.
+        """
         async with self._transfer_lock:
             result = FileTransferResult(False, False, False)
             try:
@@ -392,7 +476,7 @@ class AsyncSCPFortiOS(AsyncSCPFeature):
             except OSError:
                 size = 0
             if not size:
-                logger.warning("'%s' configuration does not exist or is empty!", filename)
+                logger.warning("'%s' does not exist or is empty!", filename)
                 return result
 
             setup = asyncio.create_task(self._ensure_scp_capability(force=force_scp_config))
@@ -403,11 +487,11 @@ class AsyncSCPFortiOS(AsyncSCPFeature):
                     logger.error("SCP feature is not enabled on device!")
                     return result
 
-                logger.debug("uploading config from '%s'", filename)
+                logger.debug("uploading '%s' to '%s'", filename, remote_name)
                 transfer = asyncio.create_task(self._async_file_transfer(
                     "put",
                     str(filename),
-                    "fgt-restore-config",
+                    remote_name,
                     progress_handler=progress_handler,
                     prevent_timeout=prevent_timeout,
                     block_size=128000,
@@ -419,11 +503,8 @@ class AsyncSCPFortiOS(AsyncSCPFeature):
                     await _finish_before_cancelling(transfer)
                     raise
                 result.transferred = result.exists = uploaded
-                if uploaded:
-                    logger.info("Configuration uploaded, device is rebooting")
                 return result
             finally:
-                # after a successful restore the device reboots with the uploaded configuration
-                if (not uploaded and cleanup and not setup.cancelled() and setup.exception() is None
-                        and setup.result()):
+                if (not (uploaded and reboots) and cleanup and not setup.cancelled()
+                        and setup.exception() is None and setup.result()):
                     await _finish_before_cancelling(self._cleanup_after_transfer())

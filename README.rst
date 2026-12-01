@@ -94,6 +94,27 @@ configuration is in effect. ``result.verified`` is always ``False``.
         result = await scp.put_config(filename="backup.conf", force_scp_config=True)
     print(result.transferred)
 
+FortiOS firmware upload
+-----------------------
+
+``put_image`` uploads a firmware image from a file path (streams are rejected).
+
+* Primary partition (default): copied to ``fgt-image``. **The FortiGate installs it and reboots
+  immediately**, so the connection drops and the SCP setting is not restored.
+* ``secondary=True``: copied to ``fgt-secondary-image`` and stored in the non-active partition
+  without reboot; the SCP setting is restored when ``cleanup=True``. Boot it later with
+  ``execute set-next-reboot secondary``.
+
+Missing or empty images are not uploaded. ``result.verified`` is always ``False``.
+
+.. code-block:: python
+
+    async with AsyncScrapli(**device) as conn:
+        scp = AsyncSrapliSCP(conn)
+        result = await scp.put_image("FGT_VM64-v7-build1234-FORTINET.out", secondary=True,
+                                     force_scp_config=True)
+    print(result.transferred)
+
 Progress bar example
 --------------------
 
