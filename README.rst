@@ -42,7 +42,7 @@ You can find it in ``test`` folder but the main part:
     print(result)
 
 FortiOS configuration in memory
-------------------------------
+-------------------------------
 
 Pass a writable ``StringIO`` or ``TextIOWrapper`` as ``filename`` to receive the
 configuration as text. Downloads use ``asyncssh.scp()`` with an anonymous
