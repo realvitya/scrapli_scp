@@ -561,5 +561,138 @@ class LinuxMemoryGetConfigTests(GetConfigTests):
         self.assert_temporary_files_removed()
 
 
+class PutConfigTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.scp = AsyncSCPFortiOS(SimpleNamespace(
+            host="firewall", timeout_ops=0,
+            transport=SimpleNamespace(session=Mock()),
+        ))
+        self.scp._ensure_scp_capability = AsyncMock(return_value=True)
+        self.scp._cleanup_after_transfer = AsyncMock()
+        self.session = self.scp.conn.transport.session
+        self.uploads = []  # (source path, uploaded bytes)
+        self.data = "config system global\n    set alias café\nend\n"
+        self.scp_mock = patch("scrapli_scp.asyncscp.base.asyncssh.scp", side_effect=self.upload).start()
+        self.memfd_patch = patch("scrapli_scp.asyncscp.fortinet_fortios.os.memfd_create", None, create=True)
+        self.memfd_patch.start()
+        self.addCleanup(patch.stopall)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.config_file = Path(directory.name) / "backup.conf"
+        self.config_file.write_text(self.data, encoding="utf-8")
+
+    async def upload(self, src, dst, **kwargs):
+        self.assertEqual(dst, (self.session, "fgt-restore-config"))
+        content = Path(src).read_bytes()
+        self.uploads.append((Path(src), content))
+        if kwargs.get("progress_handler"):
+            kwargs["progress_handler"](os.fsencode(src), b"fgt-restore-config", len(content), len(content))
+
+    def assert_staging_removed(self):
+        self.assertTrue(self.uploads)
+        for path, _ in self.uploads:
+            self.assertFalse(path.exists())
+            if path.parent != Path("/proc/self/fd"):
+                self.assertFalse(path.parent.exists())
+
+    async def test_path_upload(self):
+        progress = Mock()
+        result = await self.scp.put_config(str(self.config_file), progress_handler=progress)
+        self.assertEqual(result, FileTransferResult(True, True, False))
+        self.assertEqual(self.uploads, [(self.config_file, self.data.encode())])
+        progress.assert_called_once()
+        # device reboots with the uploaded config: nothing to restore
+        self.scp._cleanup_after_transfer.assert_not_called()
+
+    async def test_stringio_upload_from_current_position(self):
+        stream = io.StringIO("ignored:" + self.data)
+        stream.seek(len("ignored:"))
+        result = await self.scp.put_config(stream)
+        self.assertTrue(result.transferred)
+        self.assertEqual(self.uploads[0][1], self.data.encode())
+        self.assertFalse(stream.closed)
+        self.assert_staging_removed()
+
+    async def test_textiowrapper_upload(self):
+        with io.TextIOWrapper(io.BytesIO(self.data.encode()), encoding="utf-8", newline="") as stream:
+            result = await self.scp.put_config(stream)
+        self.assertTrue(result.transferred)
+        self.assertEqual(self.uploads[0][1], self.data.encode())
+        self.assert_staging_removed()
+
+    async def test_missing_or_empty_config_is_not_uploaded(self):
+        empty = self.config_file.with_name("empty.conf")
+        empty.write_text("")
+        for source in (str(self.config_file.with_name("missing.conf")), str(empty), io.StringIO("")):
+            with self.subTest(source=source):
+                result = await self.scp.put_config(source)
+                self.assertEqual(result, FileTransferResult(False, False, False))
+        self.scp_mock.assert_not_called()
+        self.scp._ensure_scp_capability.assert_not_called()
+
+    async def test_scp_not_enabled(self):
+        self.scp._ensure_scp_capability.return_value = False
+        result = await self.scp.put_config(str(self.config_file))
+        self.assertFalse(result.transferred)
+        self.scp_mock.assert_not_called()
+        self.scp._cleanup_after_transfer.assert_not_called()
+
+    async def test_failed_upload_restores_device(self):
+        self.scp_mock.side_effect = asyncssh.SFTPFailure("Permission denied")
+        result = await self.scp.put_config(io.StringIO(self.data))
+        self.assertEqual(result, FileTransferResult(False, False, False))
+        self.scp._cleanup_after_transfer.assert_awaited_once()
+
+        self.scp_mock.side_effect = RuntimeError("Transfer failed")
+        with self.assertRaisesRegex(RuntimeError, "Transfer failed"):
+            await self.scp.put_config(str(self.config_file))
+        self.assertEqual(self.scp._cleanup_after_transfer.await_count, 2)
+
+    async def test_failed_upload_without_cleanup(self):
+        self.scp_mock.side_effect = asyncssh.SFTPFailure("Permission denied")
+        await self.scp.put_config(str(self.config_file), cleanup=False)
+        self.scp._cleanup_after_transfer.assert_not_called()
+
+    async def test_cancellation_waits_for_transfer_and_restores_device(self):
+        started = asyncio.Event()
+
+        async def upload(*args, **kwargs):
+            await self.upload(*args, **kwargs)
+            started.set()
+            await asyncio.Event().wait()
+
+        self.scp_mock.side_effect = upload
+        task = asyncio.create_task(self.scp.put_config(io.StringIO(self.data)))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.scp._cleanup_after_transfer.assert_awaited_once()
+        self.assert_staging_removed()
+
+
+@unittest.skipUnless(MEMFD_CREATE is not None, "Linux memfd_create required")
+class LinuxMemoryPutConfigTests(PutConfigTests):
+    def setUp(self):
+        super().setUp()
+        self.memfd_patch.stop()
+
+    async def test_stream_staged_in_memory(self):
+        with patch("scrapli_scp.asyncscp.fortinet_fortios.TemporaryDirectory") as temporary_directory:
+            result = await self.scp.put_config(io.StringIO(self.data))
+        temporary_directory.assert_not_called()
+        self.assertTrue(result.transferred)
+        self.assertEqual(self.uploads[0][0].parent, Path("/proc/self/fd"))
+        self.assertEqual(self.uploads[0][1], self.data.encode())
+
+    async def test_memfd_failure_uses_temporary_file(self):
+        with patch("scrapli_scp.asyncscp.fortinet_fortios.os.memfd_create",
+                   side_effect=OSError(errno.ENOSYS, "Not supported"), create=True):
+            result = await self.scp.put_config(io.StringIO(self.data))
+        self.assertTrue(result.transferred)
+        self.assertNotEqual(self.uploads[0][0].parent, Path("/proc/self/fd"))
+        self.assert_staging_removed()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -76,6 +76,24 @@ On a failed transfer the stream may contain partial configuration; check
             if result.transferred:
                 config = output.getvalue()
 
+FortiOS configuration upload (restore)
+--------------------------------------
+
+``put_config`` copies a configuration to the firewall's ``fgt-restore-config`` file.
+**The FortiGate applies it and reboots immediately**, so the connection drops afterwards.
+Pass a file path, or a readable ``StringIO``/``TextIOWrapper``, which is read from its current position
+and staged in memory (Linux ``memfd_create``) or in a temporary file.
+Missing or empty configuration is not uploaded. If the upload fails and ``cleanup=True``, the
+SCP setting is restored; after a successful upload nothing is restored because the uploaded
+configuration is in effect. ``result.verified`` is always ``False``.
+
+.. code-block:: python
+
+    async with AsyncScrapli(**device) as conn:
+        scp = AsyncSrapliSCP(conn)
+        result = await scp.put_config(filename="backup.conf", force_scp_config=True)
+    print(result.transferred)
+
 Progress bar example
 --------------------
 

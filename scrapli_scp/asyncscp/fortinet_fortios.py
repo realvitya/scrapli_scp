@@ -309,3 +309,121 @@ class AsyncSCPFortiOS(AsyncSCPFeature):
             finally:
                 if cleanup and not setup.cancelled() and setup.exception() is None and setup.result():
                     await _finish_before_cancelling(self._cleanup_after_transfer())
+
+    @staticmethod
+    async def _stage_upload(stack: AsyncExitStack, data: bytes) -> str:
+        """Write data to an anonymous memory file (Linux) or a temporary file and return its path."""
+        loop = asyncio.get_running_loop()
+        memfd_create = getattr(os, "memfd_create", None)
+        if memfd_create is not None:
+            try:
+                fd = memfd_create("scrapli-scp")
+                stack.callback(os.close, fd)
+                path = f"/proc/self/fd/{fd}"
+                await _finish_before_cancelling(loop.run_in_executor(None, Path(path).write_bytes, data))
+                return path
+            except OSError:
+                logger.debug("Memory-backed staging failed; using a temporary file")
+        directory = await _finish_before_cancelling(
+            stack.enter_async_context(TemporaryDirectory(prefix="scrapli-scp-"))
+        )
+        path = str(Path(directory) / "config.conf")
+        await _finish_before_cancelling(loop.run_in_executor(None, Path(path).write_bytes, data))
+        return path
+
+    async def put_config(self,
+                         filename: Union[str, TextIO],
+                         force_scp_config: bool = False,
+                         cleanup: bool = True,
+                         progress_handler: Optional[Callable] = None,
+                         prevent_timeout: Optional[float] = None,
+                         ) -> FileTransferResult:
+        """Upload (restore) configuration to the firewall
+
+        The configuration is copied to the special `fgt-restore-config` file. FortiOS applies it
+        and REBOOTS immediately after a successful upload, so the connection will drop.
+
+        Args:
+            filename: configuration file path or readable text stream (StringIO or TextIOWrapper).
+                      Streams are read from the current position and encoded as UTF-8 into an
+                      anonymous memory file on Linux when memfd_create is available, otherwise a
+                      temporary file. Storage is released afterward.
+            force_scp_config: If set to `True`, SCP function will be enabled in the device configuration before transfer.
+                              If set to `False`, SCP functionality will be checked but won't
+                              configure the device.
+                              If set to `None`, capability won't be checked.
+            cleanup: If set to True, restore the SCP setting when the upload did not succeed. After a
+                     successful upload the uploaded configuration is in effect, so nothing is restored.
+            progress_handler: function to call by file copy (used by asyncssh.scp function).
+                              For streams, the source path is the internal staging path.
+            prevent_timeout: interval in seconds when we send an empty command to keep the SSH channel
+                             up, 0 to turn it off, default is the same as `timeout_ops`
+
+        Returns:
+            (FileTransferResult): Result of transfer. `verified` is always False since the device
+                                  reboots before the result could be checked.
+
+        Notes:
+            Missing or empty configuration is not uploaded.
+            Transfers on the same driver serialize device setup and cleanup.
+            Cancellation waits for active file operations and cleanup to finish.
+        """
+        if isinstance(filename, TextIOBase):
+            config = await _finish_before_cancelling(
+                asyncio.get_running_loop().run_in_executor(None, filename.read)
+            )
+            stack = AsyncExitStack()
+            try:
+                source = await self._stage_upload(stack, config.encode("utf-8"))
+                return await self.put_config(
+                    filename=source,
+                    force_scp_config=force_scp_config,
+                    cleanup=cleanup,
+                    progress_handler=progress_handler,
+                    prevent_timeout=prevent_timeout,
+                )
+            finally:
+                await _finish_before_cancelling(stack.aclose())
+
+        async with self._transfer_lock:
+            result = FileTransferResult(False, False, False)
+            try:
+                size = os.path.getsize(filename)
+            except OSError:
+                size = 0
+            if not size:
+                logger.warning("'%s' configuration does not exist or is empty!", filename)
+                return result
+
+            setup = asyncio.create_task(self._ensure_scp_capability(force=force_scp_config))
+            uploaded = False
+            try:
+                scp_capability = await _finish_before_cancelling(setup)
+                if scp_capability is False:
+                    logger.error("SCP feature is not enabled on device!")
+                    return result
+
+                logger.debug("uploading config from '%s'", filename)
+                transfer = asyncio.create_task(self._async_file_transfer(
+                    "put",
+                    str(filename),
+                    "fgt-restore-config",
+                    progress_handler=progress_handler,
+                    prevent_timeout=prevent_timeout,
+                    block_size=128000,
+                ))
+                try:
+                    uploaded = await asyncio.shield(transfer)
+                except asyncio.CancelledError:
+                    transfer.cancel()
+                    await _finish_before_cancelling(transfer)
+                    raise
+                result.transferred = result.exists = uploaded
+                if uploaded:
+                    logger.info("Configuration uploaded, device is rebooting")
+                return result
+            finally:
+                # after a successful restore the device reboots with the uploaded configuration
+                if (not uploaded and cleanup and not setup.cancelled() and setup.exception() is None
+                        and setup.result()):
+                    await _finish_before_cancelling(self._cleanup_after_transfer())
